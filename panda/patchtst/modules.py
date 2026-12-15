@@ -3,7 +3,7 @@ Some modules for PatchTST
 """
 
 import torch
-import torch.nn as nn
+from torch import nn
 from transformers import PatchTSTConfig
 
 
@@ -22,26 +22,33 @@ class DyT(nn.Module):
 class PatchTSTKernelEmbedding(nn.Module):
     def __init__(self, config: PatchTSTConfig):
         super().__init__()
-        poly_degrees_lst = range(2, 2 + config.poly_degrees)
+        self.poly_degrees = tuple(range(2, 2 + config.poly_degrees))
         # assert (
         #     config.patch_length
-        #     + len(poly_degrees_lst) * config.num_poly_feats
+        #     + len(self.poly_degrees) * config.num_poly_feats
         #     + config.num_rff
         #     == config.d_model
         # ), (
         #     f"Sum of features must equal d_model: d_poly + d_rff + patch_length = "
-        #     f"{len(poly_degrees_lst) * config.num_poly_feats} + {config.num_rff}"
+        #     f"{len(self.poly_degrees) * config.num_poly_feats} + {config.num_rff}"
         #     f" + {config.patch_length} != {config.d_model}"
         # )
         self.num_poly_feats = config.num_poly_feats
-        self.patch_indices = [
+        patch_indices = [
             torch.randint(
                 high=config.patch_length,
                 size=(self.num_poly_feats, d),
                 requires_grad=False,
             )
-            for d in poly_degrees_lst
+            for d in self.poly_degrees
         ]
+        # Store all degrees together so a single buffer preserves the feature mapping.
+        indices = (
+            torch.cat(patch_indices, dim=-1)
+            if patch_indices
+            else torch.empty((self.num_poly_feats, 0), dtype=torch.long)
+        )
+        self.register_buffer("patch_indices", indices)
         self.freq_weights = nn.Parameter(
             config.rff_scale * torch.randn(config.patch_length, config.num_rff // 2),
             requires_grad=config.rff_trainable,
@@ -54,7 +61,7 @@ class PatchTSTKernelEmbedding(nn.Module):
         # self.projection = nn.Linear(
         #     config.patch_length
         #     + config.num_rff
-        #     + len(self.patch_indices) * config.num_poly_feats,
+        #     + len(self.poly_degrees) * config.num_poly_feats,
         #     config.d_model,
         #     bias=False,
         # )
@@ -63,11 +70,22 @@ class PatchTSTKernelEmbedding(nn.Module):
         #     * (
         #         config.patch_length - 1
         #     )  # for x, and its 1st and 2nd order finite differences
-        #     + len(self.patch_indices) * config.num_poly_feats
+        #     + len(self.poly_degrees) * config.num_poly_feats
         #     + config.num_rff,
         #     config.d_model,
         #     bias=False,
         # )
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        # Older checkpoints omitted the indices. Keep the mapping drawn at initialization.
+        key = f"{prefix}patch_indices"
+        if key not in state_dict:
+            state_dict[key] = self.patch_indices
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
@@ -77,13 +95,15 @@ class PatchTSTKernelEmbedding(nn.Module):
         return:
             `torch.Tensor` of shape `(batch_size, num_channels, num_patches, d_model)`
         """
+        indices_by_degree = self.patch_indices.split(self.poly_degrees, dim=-1)
+
         # centered difference & polynomial features
         # o1_cdiff = x[..., 1:] - x[..., :-1]
         # o2_cdiff = o1_cdiff[..., 1:] - o1_cdiff[..., :-1]
         # cdiff_feats = torch.cat([x, o1_cdiff, o2_cdiff], dim=-1)
-        # poly_feats = [cdiff_feats[..., pis].prod(dim=-1) for pis in self.patch_indices]
+        # poly_feats = [cdiff_feats[..., pis].prod(dim=-1) for pis in indices_by_degree]
 
-        poly_feats = [x[..., pis].prod(dim=-1) for pis in self.patch_indices]
+        poly_feats = [x[..., pis].prod(dim=-1) for pis in indices_by_degree]
 
         weighted_x = x @ self.freq_weights + self.freq_biases
         rff_feats = torch.cat([torch.sin(weighted_x), torch.cos(weighted_x)], dim=-1)
